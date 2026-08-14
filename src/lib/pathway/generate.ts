@@ -8,11 +8,14 @@ import {
   findStandardStatement,
   type StandardStatement,
 } from '@/lib/learning-commons/client';
+import { layoutCrossword, sanitizeAnswer } from '@/lib/pathway/crossword';
 import type { Anchor, DeepPartial, PathwayEvent } from '@/lib/pathway/events';
 import {
+  crosswordSpec,
   fractionAreaModelSpec,
   pathwayPlan,
   standardProposal,
+  type CrosswordSpec,
   type FractionAreaModelSpec,
   type PathwayPlan,
 } from '@/lib/pathway/schema';
@@ -108,6 +111,49 @@ function normalizeWidget(spec: FractionAreaModelSpec): FractionAreaModelSpec {
     denominator,
     numerator,
     denominatorChoices: choices.includes(denominator) ? choices : [...choices, denominator].sort((a, b) => a - b),
+  };
+}
+
+/**
+ * A crossword is only a crossword if the words interlock. The model authors
+ * terms, `layoutCrossword` decides which of them earn a square, and anything
+ * that cannot cross what is already on the grid is dropped here rather than
+ * shipped as a clue pointing at nothing.
+ */
+const MIN_CROSSWORD_ENTRIES = 5;
+const MAX_CROSSWORD_ENTRIES = 18;
+
+function normalizeCrossword(spec: CrosswordSpec): { widget: CrosswordSpec | null; note: string | null } {
+  const requested = spec.entries.slice(0, MAX_CROSSWORD_ENTRIES);
+  const layout = layoutCrossword(requested);
+
+  if (layout.entries.length < MIN_CROSSWORD_ENTRIES) {
+    return {
+      widget: null,
+      note: `Only ${layout.entries.length} of ${requested.length} generated terms interlocked into a grid — too few for a crossword, so none is shown.`,
+    };
+  }
+
+  // Keep the survivors in their authored order, carrying the sanitized answer.
+  // Layout is deterministic and greedy, so replaying it on this pruned list in
+  // the browser reproduces exactly the grid measured here.
+  const placed = new Set(layout.entries.map((entry) => entry.answer));
+  const kept: CrosswordSpec['entries'] = [];
+  const seen = new Set<string>();
+
+  for (const entry of requested) {
+    const answer = sanitizeAnswer(entry.answer);
+    if (!placed.has(answer) || seen.has(answer)) continue;
+
+    seen.add(answer);
+    kept.push({ ...entry, answer });
+  }
+
+  return {
+    widget: { ...spec, entries: kept },
+    note: layout.unplaced.length
+      ? `${layout.unplaced.length} generated term${layout.unplaced.length === 1 ? '' : 's'} could not interlock and was dropped from the crossword: ${layout.unplaced.join(', ')}.`
+      : null,
   };
 }
 
@@ -213,15 +259,15 @@ async function* planPathway(
 }
 
 /**
- * Stage 5 — generate the one widget we have a generator for.
+ * Stage 5a — the fraction area model.
  *
- * The registry has exactly one entry today. Rather than force every topic
- * through a fraction model, this gates on the standard actually being about
- * fractions and returns a note otherwise — the honest shape of a first step.
+ * A manipulative only means something for the content it manipulates, so this
+ * gates on the standard actually being about fractions and returns a note
+ * otherwise rather than forcing every topic through a fraction model.
  */
 const FRACTION_CODE = /^(3|4|5)\.NF\./;
 
-async function generateWidget(
+async function generateFractionAreaModel(
   anchor: Anchor,
   plan: PathwayPlan,
 ): Promise<{ widget: FractionAreaModelSpec | null; note: string | null }> {
@@ -263,6 +309,74 @@ async function generateWidget(
   });
 
   return { widget: normalizeWidget(spec), note: null };
+}
+
+/**
+ * Stage 5b — the crossword.
+ *
+ * Every standard has vocabulary, so unlike the fraction model this runs for any
+ * subject. The anchor standard and the pathway's outcomes supply the terms the
+ * lesson is actually about; the prerequisite standards supply the shorter,
+ * already-learned words that give the grid something to interlock with — recall
+ * of prior knowledge doing double duty as puzzle scaffolding.
+ */
+async function generateCrossword(
+  anchor: Anchor,
+  plan: PathwayPlan,
+): Promise<{ widget: CrosswordSpec | null; note: string | null }> {
+  const componentBlock = anchor.learningComponents.length
+    ? anchor.learningComponents.map((c) => `- id: ${c.identifier}\n  skill: ${c.description}`).join('\n')
+    : '(none published for this standard — set learningComponentId to null)';
+
+  const prerequisiteBlock = anchor.prerequisites.length
+    ? anchor.prerequisites
+        .map((p) => `- ${p.statementCode} (grade ${p.gradeLevel}): ${p.description}`)
+        .join('\n')
+    : '(no prerequisite standards published — draw the supporting terms from the anchor standard instead)';
+
+  const spec = await generateStructured({
+    schema: crosswordSpec,
+    system: [
+      'You write the terms and clues for a vocabulary crossword. You do not lay out a grid:',
+      'the words are interlocked by an algorithm afterwards, and any word that cannot cross',
+      'another is thrown away — so supply words that share letters, and plenty of short ones.',
+      'Terms are the vocabulary this standard makes students read, say and write — words that',
+      'would earn a place on the classroom word wall. Never lift incidental words out of the',
+      'phrasing of a standard: in "the quantity formed by 1 part", the term being taught is',
+      '"unit fraction", not "quantity" or "formed". Draw the central terms from the anchor',
+      'standard, its learning components and the learning outcomes; mark those source',
+      '"anchor". Fill the rest from the prerequisite standards, marked source "prerequisite",',
+      'so solving the puzzle rehearses the prior knowledge the lesson depends on.',
+      'Set sourceCode to the statement code the term came from.',
+      'A clue defines or exemplifies the term in the plainest language the grade band allows.',
+      'Never put the answer, its plural, or a word sharing its root inside its own clue.',
+      'Write clues in words, never in LaTeX or symbols. Where a known misconception has a',
+      'name, clue the correct term precisely enough to rule the misconception out.',
+      'No proper nouns, no abbreviations, no two entries meaning the same thing.',
+    ].join(' '),
+    prompt: [
+      `Big idea of the lesson: ${plan.bigIdea}`,
+      '',
+      `Anchor standard ${anchor.standard.statementCode} (${anchor.standard.academicSubject}, grade ${anchor.standard.gradeLevels.join('/')}):`,
+      anchor.standard.description,
+      '',
+      'Learning components:',
+      componentBlock,
+      '',
+      'Learning outcomes this puzzle consolidates:',
+      plan.outcomes.map((o, i) => `${i + 1}. ${o.statement}`).join('\n'),
+      '',
+      'Prerequisite standards (source of the supporting terms):',
+      prerequisiteBlock,
+      '',
+      'Misconceptions the clues should not reinforce:',
+      plan.misconceptions.map((m) => `- ${m}`).join('\n'),
+      '',
+      `Grade band: ${plan.gradeBand}. Write the puzzle for the "practice" step of this pathway.`,
+    ].join('\n'),
+  });
+
+  return normalizeCrossword(spec);
 }
 
 /**
@@ -338,19 +452,28 @@ export async function* streamPathway(
   yield { type: 'plan', plan };
   yield { type: 'stage', stage: 'plan', status: 'done', detail: `${plan.steps.length} steps` };
 
-  // The widget gate depends only on the anchor, so a skip is knowable here and
-  // reported as a skip rather than a silent absence.
-  if (!FRACTION_CODE.test(anchor.standard.statementCode)) {
-    const { note } = await generateWidget(anchor, plan);
-    yield { type: 'stage', stage: 'widget', status: 'skipped', detail: 'No generator for this standard' };
-    yield { type: 'widget', widget: null, note };
-    yield { type: 'done' };
-    return;
+  yield { type: 'stage', stage: 'widget', status: 'active' };
+
+  // Both generators start now and are awaited in a fixed order: the run takes
+  // as long as the slower one rather than their sum, and the widgets still
+  // arrive in the order the pathway uses them — model first, then practice.
+  const pending = [
+    generateFractionAreaModel(anchor, plan),
+    generateCrossword(anchor, plan),
+  ];
+
+  let built = 0;
+  for (const generator of pending) {
+    const { widget, note } = await generator;
+    if (widget) built += 1;
+    yield { type: 'widget', widget, note };
   }
 
-  yield { type: 'stage', stage: 'widget', status: 'active' };
-  const { widget, note } = await generateWidget(anchor, plan);
-  yield { type: 'widget', widget, note };
-  yield { type: 'stage', stage: 'widget', status: 'done' };
+  yield {
+    type: 'stage',
+    stage: 'widget',
+    status: built > 0 ? 'done' : 'skipped',
+    detail: built > 0 ? `${built} widget${built === 1 ? '' : 's'}` : 'No generator produced one',
+  };
   yield { type: 'done' };
 }

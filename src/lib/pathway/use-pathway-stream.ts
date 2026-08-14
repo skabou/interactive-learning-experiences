@@ -10,7 +10,7 @@ import {
   type PathwayEvent,
   type StageId,
 } from '@/lib/pathway/events';
-import type { FractionAreaModelSpec, PathwayPlan } from '@/lib/pathway/schema';
+import type { PathwayPlan, WidgetSpec } from '@/lib/pathway/schema';
 
 export type StageStatus = 'pending' | 'active' | 'done' | 'skipped';
 
@@ -23,8 +23,10 @@ export type PathwayState = {
   anchor: Anchor | null;
   /** Partial while the model writes, replaced by the validated plan at the end. */
   plan: DeepPartial<PathwayPlan> | null;
-  widget: FractionAreaModelSpec | null;
-  widgetNote: string | null;
+  /** Appended to as each generator reports in, so widgets render as they land. */
+  widgets: WidgetSpec[];
+  /** Why a generator produced nothing — surfaced, not hidden. */
+  widgetNotes: string[];
   error: string | null;
   /**
    * Run timing. Timestamps are taken in event handlers and passed in, so the
@@ -44,8 +46,8 @@ const initialState: PathwayState = {
   verdicts: {},
   anchor: null,
   plan: null,
-  widget: null,
-  widgetNote: null,
+  widgets: [],
+  widgetNotes: [],
   error: null,
   startedAt: null,
   finishedAt: null,
@@ -98,7 +100,12 @@ function reducer(state: PathwayState, action: Action): PathwayState {
     case 'plan':
       return { ...state, plan: event.plan };
     case 'widget':
-      return { ...state, widget: event.widget, widgetNote: event.note };
+      // One event per generator, so both lists grow rather than being replaced.
+      return {
+        ...state,
+        widgets: event.widget ? [...state.widgets, event.widget] : state.widgets,
+        widgetNotes: event.note ? [...state.widgetNotes, event.note] : state.widgetNotes,
+      };
     case 'error':
       return { ...state, status: 'error', error: event.message, finishedAt: action.at };
     case 'done':
