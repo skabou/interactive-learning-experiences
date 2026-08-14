@@ -17,6 +17,13 @@ const WIDGETS = [
       'Swipe a card left or right to answer a question or sort a statement into a category. Supports drag gestures and emits a completion event with per-card results.',
     tags: ['flashcards', 'true/false', 'sorting'],
   },
+  {
+    slug: 'crossword',
+    name: 'Crossword',
+    description:
+      'Solve a vocabulary crossword built from a standard and its prerequisites. The spec carries only terms and clues — the grid is interlocked in code — and each clue names the standard it came from.',
+    tags: ['vocabulary', 'any subject', 'keyboard'],
+  },
 ];
 
 export default function DemoIndex() {
